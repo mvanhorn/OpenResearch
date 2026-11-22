@@ -91,6 +91,7 @@ fn prepare_path(
     paper_pdf: Option<&[u8]>,
 ) -> Result<PathBuf> {
     let path = expand_path(path)?;
+    let mut created_blank_folder = false;
     if let Some(url) = clone_url.map(str::trim).filter(|url| !url.is_empty()) {
         if path.exists() {
             let mut entries = std::fs::read_dir(&path)?;
@@ -105,6 +106,23 @@ fn prepare_path(
         }
         git::clone_public(url, &path, shallow_clone)?;
         git::rename_origin_to_upstream(&path)?;
+    } else if require_new_folder && create_folder && paper_pdf.is_none() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                crate::error::anyhow!("Could not create {}: {error}", parent.display())
+            })?;
+        }
+        std::fs::create_dir(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                crate::error::anyhow!(
+                    "{} already exists; choose a new folder for a blank project",
+                    path.display()
+                )
+            } else {
+                crate::error::anyhow!("Could not create {}: {error}", path.display())
+            }
+        })?;
+        created_blank_folder = true;
     } else if require_new_folder && path.exists() {
         return Err(crate::error::anyhow!(
             "{} already exists; choose a new folder for a blank project",
@@ -122,7 +140,27 @@ fn prepare_path(
         return Err(crate::error::anyhow!("{} is not a folder", path.display()));
     }
 
-    if paper_pdf.is_some() && std::fs::read_dir(&path)?.next().is_some() {
+    let result = prepare_repository(&path, require_new_folder, initialize_git, paper_pdf);
+    if let Err(error) = &result {
+        if created_blank_folder {
+            if let Err(cleanup) = std::fs::remove_dir(&path) {
+                return Err(crate::error::anyhow!(
+                    "{error}; could not remove {}: {cleanup}. Move the folder aside before retrying.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    result
+}
+
+fn prepare_repository(
+    path: &Path,
+    require_new_folder: bool,
+    initialize_git: bool,
+    paper_pdf: Option<&[u8]>,
+) -> Result<PathBuf> {
+    if paper_pdf.is_some() && std::fs::read_dir(path)?.next().is_some() {
         return Err(crate::error::anyhow!(
             "{} must be empty to start a paper project",
             path.display()
@@ -136,9 +174,9 @@ fn prepare_path(
     // repository is the project the user means.
     let owns_folder = require_new_folder || paper_pdf.is_some();
     let repository_state = if owns_folder {
-        git::own_repository_state(&path)
+        git::own_repository_state(path)
     } else {
-        git::repository_state(&path)
+        git::repository_state(path)
     };
     if repository_state == git::RepositoryState::Invalid {
         return Err(crate::error::anyhow!(
@@ -164,12 +202,12 @@ fn prepare_path(
             })?;
         }
         if owns_folder {
-            git::initialize_own_repository(&path)?;
+            git::initialize_own_repository(path)?;
         } else {
-            git::initialize_repository(&path)?;
+            git::initialize_repository(path)?;
         }
     }
-    let root = git::repository_root(&path)?;
+    let root = git::repository_root(path)?;
     git::validate_project_repository(&root)?;
     Ok(root)
 }
@@ -1081,6 +1119,55 @@ mod tests {
         assert!(error.to_string().contains("choose a new folder"));
         assert!(store.list_local_projects().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn blank_project_retries_after_git_error() {
+        if !crate::config::in_test_child(&["GIT_CONFIG_COUNT", "GIT_TRACE"]) {
+            return;
+        }
+        let root = root();
+        let store = Store::open_at(root.join("data")).unwrap();
+        let path = root.join("project");
+        let create = |path: &Path| {
+            create_project(
+                &store,
+                "Blank project",
+                path.to_str().unwrap(),
+                CreateProjectOptions {
+                    create_folder: true,
+                    require_new_folder: true,
+                    initialize_git: true,
+                    ..Default::default()
+                },
+            )
+        };
+        std::env::set_var("GIT_CONFIG_COUNT", "invalid");
+        assert!(create(&path).is_err());
+        assert!(store.list_local_projects().unwrap().is_empty());
+
+        let partial = root.join("partial");
+        let trace = partial.join("git-trace");
+        std::env::set_var("GIT_TRACE", &trace);
+        let error = create(&partial).unwrap_err().to_string();
+        assert!(error.contains(partial.to_str().unwrap()), "{error}");
+        assert!(store.list_local_projects().unwrap().is_empty());
+        let bytes = std::fs::read(&trace).unwrap();
+        assert!(!bytes.is_empty());
+        std::env::remove_var("GIT_TRACE");
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        let error = create(&partial).unwrap_err().to_string();
+        assert!(error.contains(partial.to_str().unwrap()), "{error}");
+        assert!(store.list_local_projects().unwrap().is_empty());
+        assert_eq!(std::fs::read(&trace).unwrap(), bytes);
+
+        create(&path).unwrap();
+        let projects = store.list_local_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(
+            Path::new(&projects[0].repo_path),
+            crate::paths::canonicalize(&path).unwrap()
+        );
     }
 
     #[test]
